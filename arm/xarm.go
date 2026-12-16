@@ -787,6 +787,9 @@ func connectionTypeFromCmd(cmd map[string]any, detectedSubmodel string) connecti
 }
 
 func (x *xArm) DoCommand(ctx context.Context, cmd map[string]any) (map[string]any, error) {
+	if cmd["command"] == statusCommand {
+		return x.status()
+	}
 	resp := map[string]any{}
 	validCommand := false
 
@@ -1036,6 +1039,30 @@ func (x *xArm) DoCommand(ctx context.Context, cmd map[string]any) (map[string]an
 		return nil, errors.New("command not found")
 	}
 	return resp, nil
+}
+
+// statusCommand is the DoCommand {"command": "status"}: the measured joints with the time they
+// arrived, so joints read from several arms can be compared at one instant (RDK's
+// motionplan/multiarm does, to stop linked arms that drift apart).
+const statusCommand = "status"
+
+// statusMaxAge is how old the latest real-time sample may be for status to report it.
+const statusMaxAge = 100 * time.Millisecond
+
+// status reports the measured joints from the real-time report, which telemetry reads.
+func (x *xArm) status() (map[string]any, error) {
+	s, ok := x.realtimeStream.latest()
+	if !ok {
+		return nil, errors.New("status needs the real-time report, which is read only with telemetry on, and none has arrived")
+	}
+	if age := time.Since(s.HostRecv); age > statusMaxAge {
+		return nil, fmt.Errorf("the latest real-time report is %v old", age.Round(time.Millisecond))
+	}
+	degs := make([]any, x.dof)
+	for i := range degs {
+		degs[i] = utils.RadToDeg(float64(s.ActualPos[i]))
+	}
+	return map[string]any{"received_at": s.HostRecv.Format(time.RFC3339Nano), "jt_cur_pos_deg": degs}, nil
 }
 
 func (x *xArm) Name() resource.Name {

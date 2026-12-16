@@ -257,3 +257,32 @@ func TestRealtimeRateOnHardware(t *testing.T) {
 		deltas[0], deltas[len(deltas)/2], deltas[len(deltas)*99/100], deltas[len(deltas)-1])
 	t.Logf("last sample: state=%d mode=%d cmdnum=%d actual_pos=%v", s.State, s.Mode, s.CmdNum, s.ActualPos)
 }
+
+func TestStatusReportsTheLatestRealtimeSample(t *testing.T) {
+	x := &xArm{dof: 6}
+	_, err := x.status()
+	test.That(t, err, test.ShouldNotBeNil)
+
+	x.realtimeStream = &realtimeStream{ch: make(chan realtimeSample, 1)}
+	_, err = x.status()
+	test.That(t, err, test.ShouldNotBeNil)
+
+	before := time.Now()
+	test.That(t, x.realtimeStream.handlePacket(buildRealtime(1, 0, 1, 0)), test.ShouldBeNil)
+	resp, err := x.DoCommand(context.Background(), map[string]any{"command": "status"})
+	test.That(t, err, test.ShouldBeNil)
+
+	at, err := time.Parse(time.RFC3339Nano, resp["received_at"].(string))
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, at.Before(before), test.ShouldBeFalse)
+	degs := resp["jt_cur_pos_deg"].([]any)
+	test.That(t, len(degs), test.ShouldEqual, 6)
+	for j, d := range degs {
+		test.That(t, d.(float64), test.ShouldAlmostEqual, float64(realtimeTestValue(realtimeOffsetActualPos, j))*180/math.Pi, 1e-3)
+	}
+
+	// A stale sample isn't reported, so the caller falls back to reading the joints.
+	x.realtimeStream.last.HostRecv = time.Now().Add(-time.Second)
+	_, err = x.status()
+	test.That(t, err, test.ShouldNotBeNil)
+}

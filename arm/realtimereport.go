@@ -99,6 +99,9 @@ type realtimeStream struct {
 	drops     atomic.Uint64
 	conn      *reportConn
 	closeOnce sync.Once
+
+	mu   sync.Mutex
+	last realtimeSample
 }
 
 // newRealtimeStream streams from addr into a channel of size buf. A failed
@@ -133,12 +136,25 @@ func (s *realtimeStream) handlePacket(pkt []byte) error {
 		return err
 	}
 	smp.HostRecv = time.Now()
+	s.mu.Lock()
+	s.last = smp
+	s.mu.Unlock()
 	select {
 	case s.ch <- smp:
 	default:
 		s.drops.Add(1)
 	}
 	return nil
+}
+
+// latest returns the most recent sample, or false when none has arrived. Safe on a nil stream.
+func (s *realtimeStream) latest() (realtimeSample, bool) {
+	if s == nil {
+		return realtimeSample{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.last, !s.last.HostRecv.IsZero()
 }
 
 // Drops returns how many samples were dropped because the channel was full.

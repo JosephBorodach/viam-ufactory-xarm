@@ -425,3 +425,40 @@ func TestJointPosParams(t *testing.T) {
 	test.That(t, jointPosParams(true), test.ShouldResemble, []byte{1})
 	test.That(t, jointPosParams(false), test.ShouldBeNil)
 }
+
+func TestStartAtFromExtra(t *testing.T) {
+	at := time.UnixMicro(1_765_843_200_123_456)
+
+	got, err := startAtFromExtra(nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, got.IsZero(), test.ShouldBeTrue)
+
+	// In-process callers pass an int64; over the API it arrives as a float64.
+	for _, v := range []any{at.UnixMicro(), float64(at.UnixMicro())} {
+		got, err = startAtFromExtra(map[string]any{startAtExtraKey: v})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, got.Equal(at), test.ShouldBeTrue)
+	}
+
+	_, err = startAtFromExtra(map[string]any{startAtExtraKey: "soon"})
+	test.That(t, err, test.ShouldNotBeNil)
+}
+
+func TestStreamAnchor(t *testing.T) {
+	now := time.Now()
+
+	anchor, err := streamAnchor(now, time.Time{})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, anchor.Equal(now), test.ShouldBeTrue)
+
+	// A shared start ahead, or just behind, is kept so this arm runs on the others' clock.
+	for _, startAt := range []time.Time{now.Add(30 * time.Millisecond), now.Add(-startAtLateness / 2)} {
+		anchor, err = streamAnchor(now, startAt)
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, anchor.Equal(startAt), test.ShouldBeTrue)
+	}
+
+	_, err = streamAnchor(now, now.Add(-3*startAtLateness))
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "late")
+}

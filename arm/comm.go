@@ -725,6 +725,11 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	// we ignore a `direct` setting from `extra`.
 	mo.direct = false
 
+	startAt, err := startAtFromExtra(extra)
+	if err != nil {
+		return err
+	}
+
 	// start() trusts the rich report, which can trail the controller by a packet, so an arm that
 	// just dropped out of motion-ready (after a rejected stream, a parameter change, etc.) could
 	// silently ignore every setpoint. Check the arm itself, as the unary path does.
@@ -799,7 +804,12 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 			// reach us, across a batch boundary or behind a slow producer, none of that wait is charged
 			// against the schedule.
 			if anchor.IsZero() {
-				anchor = time.Now()
+				if anchor, err = streamAnchor(time.Now(), startAt); err != nil {
+					return err
+				}
+				if !utils.SelectContextOrWait(ctx, time.Until(anchor)) {
+					return ctx.Err()
+				}
 			}
 
 			intended := anchor.Add(prevTime)
@@ -823,6 +833,46 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 			return ctx.Err()
 		}
 	}
+}
+
+// startAtExtraKey pins a streamed trajectory's t=0 to a wall-clock time, in Unix microseconds, so
+// arms streamed together start together. RDK's motionplan/multiarm sets it.
+const startAtExtraKey = "start_at_unix_us"
+
+// startAtLateness is how late a stream may reach its shared start and still keep it; the schedule
+// catches up within a couple of setpoints. Any later and this arm would run behind the others.
+const startAtLateness = 10 * time.Millisecond
+
+// startAtFromExtra returns the shared start in extra, or the zero time when there is none. Over
+// the API the number arrives as a float64, which holds Unix microseconds exactly.
+func startAtFromExtra(extra map[string]any) (time.Time, error) {
+	v, ok := extra[startAtExtraKey]
+	if !ok {
+		return time.Time{}, nil
+	}
+	switch us := v.(type) {
+	case int64:
+		return time.UnixMicro(us), nil
+	case int:
+		return time.UnixMicro(int64(us)), nil
+	case float64:
+		return time.UnixMicro(int64(us)), nil
+	default:
+		return time.Time{}, fmt.Errorf("%s must be Unix microseconds, got %T", startAtExtraKey, v)
+	}
+}
+
+// streamAnchor returns the wall-clock time of a stream's t=0: now, or the shared start when there
+// is one. It refuses a shared start that passed more than startAtLateness ago, before anything moves.
+func streamAnchor(now, startAt time.Time) (time.Time, error) {
+	if startAt.IsZero() {
+		return now, nil
+	}
+	if late := now.Sub(startAt); late > startAtLateness {
+		return time.Time{}, fmt.Errorf("reached the shared start %v late, more than the %v allowed; start the arms with more lead",
+			late.Round(time.Millisecond), startAtLateness)
+	}
+	return startAt, nil
 }
 
 // streamLimits returns the per-joint velocity and acceleration bounds a streamed trajectory is

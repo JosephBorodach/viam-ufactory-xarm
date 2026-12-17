@@ -26,6 +26,15 @@ import (
 )
 
 const servoMotionMode = 1
+
+// Streamed trajectory sub-step pacing. Each incoming planned waypoint is split into
+// ceil(dt / maxServoInterval) equal sub-steps. The arm's internal servo tick is on this
+// order, so sub-steps shorter than this yield no benefit; longer ones put a per-arm
+// chase lag on each sub-step that compounds into inter-arm drift.
+const (
+	maxServoInterval = 8 * time.Millisecond
+	maxStreamLate    = 2 * maxServoInterval
+)
 const manualMode = 2
 const errorState = 1 << 6
 const warningState = 1 << 5
@@ -751,8 +760,9 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	// because the producer is starving us, sends immediately with no wait; the arm holds its last
 	// setpoint until we catch up. Keeping the arm fed is the caller's contract, not ours to repair.
 	var anchor time.Time
-	// Each point is sent when the wait for the previous one ends, so it is due at anchor+prevTime.
-	var prevTime time.Duration
+	// Each incoming trajectory point is sub-divided into ≤maxServoInterval sub-steps between
+	// prev and the point itself, linearly interpolated. See the servoBetween loop below.
+	var prev arm.TrajectoryPoint
 	validator := newTrajectoryStreamValidator()
 
 	velLimits, accLimits := streamLimits(x.model, mo, x.conf.streamLimitToleranceRatio())
@@ -793,10 +803,10 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 			// is the check we want.
 			step := mv.addPoint(p.Positions, p.Time)
 
-			// The validator above guarantees the first point is the t=0 point. Its accelerations are the
-			// only actionable content on it, and the xArm has no interface to command those, so skip it and
-			// let the next point start the motion.
+			// The validator above guarantees the first point is the t=0 point. Keep it as the start
+			// of the servoBetween subdivision to the next point and move on without sending.
 			if p.Time == 0 {
+				prev = p
 				continue
 			}
 
@@ -812,16 +822,41 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 				}
 			}
 
-			intended := anchor.Add(prevTime)
-			if err := x.sendJointStep(ctx, p.Positions, mo); err != nil {
-				return err
+			// servoBetween: split (prev → p) into ≤maxServoInterval sub-steps, linearly interpolate,
+			// and send each sub-step on its own wall-clock slot anchored to the stream start. xArm's
+			// MoveJoints 0x1D ignores its motion-time field (comm.go sendJointStep below), so we can't
+			// match fairino's per-command finish-time contract — but shrinking each setpoint delta to
+			// what the controller completes well within one 8ms tick keeps the per-arm chase lag small
+			// and uniform, which is what inter-arm drift actually cares about.
+			dt := p.Time - prev.Time
+			steps := int(math.Ceil(float64(dt) / float64(maxServoInterval)))
+			if steps < 1 {
+				steps = 1
 			}
-			mv.recordSend(sendRecord{step: step, received: received, intended: intended, sent: time.Now()})
-
-			if !utils.SelectContextOrWait(ctx, time.Until(anchor.Add(p.Time))) {
-				return ctx.Err()
+			stepDur := dt / time.Duration(steps)
+			for k := 1; k <= steps; k++ {
+				sendAt := anchor.Add(prev.Time + stepDur*time.Duration(k-1))
+				if late := time.Since(sendAt); late > maxStreamLate {
+					return fmt.Errorf("stream fell %v behind schedule at sub-step %d/%d toward point at %v",
+						late.Round(time.Millisecond), k, steps, p.Time)
+				}
+				frac := float64(k) / float64(steps)
+				target := make([]float64, len(p.Positions))
+				for i := range target {
+					target[i] = prev.Positions[i] + (p.Positions[i]-prev.Positions[i])*frac
+				}
+				if !utils.SelectContextOrWait(ctx, time.Until(sendAt)) {
+					return ctx.Err()
+				}
+				if err := x.sendJointStep(ctx, target, mo); err != nil {
+					return err
+				}
+				mv.recordSend(sendRecord{step: step, received: received, intended: sendAt, sent: time.Now()})
+				if !utils.SelectContextOrWait(ctx, time.Until(sendAt.Add(stepDur))) {
+					return ctx.Err()
+				}
 			}
-			prevTime = p.Time
+			prev = p
 
 		}
 		// Acknowledge each wire batch. `Response` is empty today, but emitting one per batch exercises

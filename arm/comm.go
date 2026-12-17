@@ -734,6 +734,16 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	// we ignore a `direct` setting from `extra`.
 	mo.direct = false
 
+	// Per-sub-step send options: the trajectory shape (small deltas per 8ms slot) already enforces the
+	// commanded motion, but every sendJointStep rides mo.speed/acceleration as bounds the controller
+	// chases to. At low commanded speeds those bounds throttle each sub-step to longer than its slot,
+	// the chase queue grows, and inter-arm drift blows up. Elevate them well past anything one 8ms
+	// sub-step could actually need so they never bind — joint units are rad/s and rad/s², matching
+	// moveOptions.
+	stepMo := mo
+	stepMo.speed = math.Pi               // 180 deg/s per joint
+	stepMo.acceleration = 20 * math.Pi   // 3600 deg/s² per joint
+
 	startAt, err := startAtFromExtra(extra)
 	if err != nil {
 		return err
@@ -848,7 +858,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 				if !utils.SelectContextOrWait(ctx, time.Until(sendAt)) {
 					return ctx.Err()
 				}
-				if err := x.sendJointStep(ctx, target, mo); err != nil {
+				if err := x.sendJointStep(ctx, target, stepMo); err != nil {
 					return err
 				}
 				mv.recordSend(sendRecord{step: step, received: received, intended: sendAt, sent: time.Now()})
